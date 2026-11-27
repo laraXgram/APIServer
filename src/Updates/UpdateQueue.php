@@ -106,18 +106,36 @@ final class UpdateQueue
         }
 
         $result = [];
-        foreach ($this->events as $id => [$data, $expiresAt, $extra]) {
-            if ($id < $fromId) {
-                continue;
+        if ($this->tailId - $fromId < count($this->events)) {
+            // close to the tail, as a consumer that keeps up is: look the identifiers up instead of walking the whole queue
+            for ($id = max($fromId, 0); $id < $this->tailId; $id++) {
+                if (!isset($this->events[$id])) {
+                    continue;
+                }
+                [$data, $expiresAt, $extra] = $this->events[$id];
+                if ($expiresAt < $now) {
+                    $this->remove($id);
+                    continue;
+                }
+                if (count($result) === $limit) {
+                    break;
+                }
+                $result[] = ['id' => $id, 'data' => $data, 'expires_at' => $expiresAt, 'extra' => $extra];
             }
-            if ($expiresAt < $now) {
-                $this->remove($id);
-                continue;
+        } else {
+            foreach ($this->events as $id => [$data, $expiresAt, $extra]) {
+                if ($id < $fromId) {
+                    continue;
+                }
+                if ($expiresAt < $now) {
+                    $this->remove($id);
+                    continue;
+                }
+                if (count($result) === $limit) {
+                    break;
+                }
+                $result[] = ['id' => $id, 'data' => $data, 'expires_at' => $expiresAt, 'extra' => $extra];
             }
-            if (count($result) === $limit) {
-                break;
-            }
-            $result[] = ['id' => $id, 'data' => $data, 'expires_at' => $expiresAt, 'extra' => $extra];
         }
 
         $this->saveMeta();
