@@ -538,7 +538,9 @@ trait ReceivesUpdates
         $id = $this->tqueue?->push($data, $this->getUnixTime() + $timeout, $webhookQueueId) ?? 0;
 
         if ($id !== 0) {
-            if ($this->webhookUrl === '') {
+            if ($this->subscription !== null) {
+                $this->subscription->notify();
+            } elseif ($this->webhookUrl === '') {
                 $this->longPollWakeup(false);
             } else {
                 $this->notifyWebhook();
@@ -552,6 +554,9 @@ trait ReceivesUpdates
 
     public function processGetUpdatesQuery(Query $query): void
     {
+        if ($this->failSubscriptionConflict($query)) {
+            return;
+        }
         if ($this->hasActiveWebhook()) {
             $this->failQueryConflict('Conflict: can\'t use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first', $query);
 
@@ -674,6 +679,13 @@ trait ReceivesUpdates
 
     private function abortLongPoll(bool $fromSetWebhook): void
     {
+        $this->abortLongPollWith($fromSetWebhook
+            ? 'Conflict: terminated by setWebhook request'
+            : 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running');
+    }
+
+    private function abortLongPollWith(string $message): void
+    {
         if ($this->longPollQuery === null) {
             return;
         }
@@ -681,9 +693,7 @@ trait ReceivesUpdates
         $query = $this->longPollQuery;
         $this->longPollQuery = null;
         $this->clearLongPollTimer();
-        $this->failQueryConflict($fromSetWebhook
-            ? 'Conflict: terminated by setWebhook request'
-            : 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running', $query);
+        $this->failQueryConflict($message, $query);
     }
 
     private function failQueryConflict(string $message, Query $query): void

@@ -46,6 +46,12 @@ final class Query
     public int $rawSize = 0;
 
     /**
+     * The WebSocket connection of a subscribeWebsocket request: the
+     * subscription runs on it once the request is answered successfully.
+     */
+    public ?\LaraGram\Server\Websocket\Connection $websocket = null;
+
+    /**
      * @param list<array{0: string, 1: string}> $args
      * @param list<array{0: string, 1: string}> $headers lower-cased names
      * @param list<HttpFile> $files

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LaraGram\Server\Http;
 
 use LaraGram\Log\LoggerInterface;
+use LaraGram\Server\Websocket\Connection as WebsocketConnection;
 use Swoole\Server;
 
 /**
@@ -33,6 +34,9 @@ final class HttpInboundConnection
     private bool $closed = false;
 
     private HttpMessageParser $parser;
+
+    /** Set once the connection switched to the WebSocket protocol. */
+    private ?WebsocketConnection $websocket = null;
 
     /**
      * @param \Closure(array<string, mixed>, self): void $handler answers one request
@@ -87,6 +91,25 @@ final class HttpInboundConnection
         if (!$this->draining) {
             $this->parser->abort();
         }
+        $this->websocket?->onClosed();
+    }
+
+    /**
+     * Hand the connection over to the WebSocket protocol: what the client
+     * sends from now on are frames. Called while the upgrade request is
+     * being handled, before the handshake response is written.
+     */
+    public function upgrade(WebsocketConnection $websocket): void
+    {
+        $this->websocket = $websocket;
+    }
+
+    /**
+     * Close the connection once everything written is sent.
+     */
+    public function disconnect(): void
+    {
+        $this->close();
     }
 
     public function isClosed(): bool
@@ -147,12 +170,25 @@ final class HttpInboundConnection
                 $this->paused = !$this->server->resume($this->fd);
             }
 
+            if ($this->websocket !== null) {
+                $this->websocket->receive($data);
+                continue;
+            }
+
             $this->parser->append($data);
             unset($data);
 
             try {
                 while (!$this->closed && ($request = $this->parser->next()) !== null) {
                     ($this->handler)($request, $this);
+                    if ($this->websocket !== null) {
+                        // the client may have sent frames right after the handshake
+                        $rest = $this->parser->takeInput();
+                        if ($rest !== '') {
+                            $this->websocket->receive($rest);
+                        }
+                        break;
+                    }
                 }
             } catch (HttpReaderException $e) {
                 // HttpConnectionBase::loop: a bare status line, then the connection closes

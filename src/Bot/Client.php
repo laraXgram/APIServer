@@ -13,6 +13,7 @@ use LaraGram\Server\Bot\Concerns\HandlesBusiness;
 use LaraGram\Server\Bot\Concerns\HandlesFiles;
 use LaraGram\Server\Bot\Concerns\HandlesRichMessages;
 use LaraGram\Server\Bot\Concerns\HandlesWebhook;
+use LaraGram\Server\Bot\Concerns\HandlesWebsocket;
 use LaraGram\Server\Bot\Concerns\ParsesArguments;
 use LaraGram\Server\Bot\Concerns\ParsesMedia;
 use LaraGram\Server\Bot\Concerns\ReceivesChatUpdates;
@@ -75,6 +76,7 @@ final class Client
     use HandlesRichMessages;
     use HandlesFiles;
     use HandlesWebhook;
+    use HandlesWebsocket;
     use ParsesArguments;
     use ParsesMedia;
     use ReceivesChatUpdates;
@@ -117,6 +119,10 @@ final class Client
         'setstickersetthumb' => 'processSetStickerSetThumbnailQuery',
         'sendcustomrequest' => 'processSendCustomRequestQuery',
         'answercustomquery' => 'processAnswerCustomQueryQuery',
+        // updates over WebSocket, an addition of this server
+        'subscribewebsocket' => 'processSubscribeWebsocketQuery',
+        'unsubscribewebsocket' => 'processUnsubscribeWebsocketQuery',
+        'getwebsocketinfo' => 'processGetWebsocketInfoQuery',
     ];
 
     private const SESSION_NAME = 'bot';
@@ -345,7 +351,8 @@ final class Client
      */
     private static function isLocalMethod(string $method): bool
     {
-        return in_array($method, ['close', 'logout', 'getme', 'getupdates', 'setwebhook', 'deletewebhook', 'getwebhookinfo'], true);
+        return in_array($method, ['close', 'logout', 'getme', 'getupdates', 'setwebhook', 'deletewebhook', 'getwebhookinfo',
+            'subscribewebsocket', 'unsubscribewebsocket', 'getwebsocketinfo'], true);
     }
 
     /**
@@ -509,6 +516,7 @@ final class Client
         if ($this->longPollQuery !== null) {
             $this->longPollWakeup(true);
         }
+        $this->closeSubscription();
 
         while (!$this->cmdQueue->isEmpty()) {
             $this->failQueryClosing($this->cmdQueue->dequeue());
@@ -1079,6 +1087,7 @@ final class Client
 
         $this->needClose = true;
         $this->closing = true;
+        $this->closedByRequest = true;
         $this->disconnect();
         $query->answerQuery(true);
         $this->onClosed();
@@ -1098,6 +1107,7 @@ final class Client
         }
 
         $this->loggingOut = true;
+        $this->closedByRequest = true;
         $this->disconnect();
         $query->answerQuery(true);
         $this->onClosed();

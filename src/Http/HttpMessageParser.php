@@ -37,6 +37,8 @@ final class HttpMessageParser
 
     private bool $keepAlive = true;
 
+    private string $httpMethod = '';
+
     /** @var list<array{0: string, 1: string}> */
     private array $headers = [];
 
@@ -62,7 +64,7 @@ final class HttpMessageParser
     /**
      * The next complete request, or null when more bytes are needed.
      *
-     * @return array{path: string, args: list<array{0: string, 1: string}>, files: list<HttpFile>, params_size: int, headers: list<array{0: string, 1: string}>, keep_alive: bool, raw_size: int}|null
+     * @return array{path: string, args: list<array{0: string, 1: string}>, files: list<HttpFile>, params_size: int, headers: list<array{0: string, 1: string}>, keep_alive: bool, raw_size: int, http_method: string}|null
      *
      * @throws HttpReaderException
      */
@@ -79,6 +81,18 @@ final class HttpMessageParser
         }
 
         return $this->complete();
+    }
+
+    /**
+     * The bytes received after the last request: the connection switched
+     * protocols and they belong to the new one.
+     */
+    public function takeInput(): string
+    {
+        $input = $this->input;
+        $this->input = '';
+
+        return $input;
     }
 
     /**
@@ -102,6 +116,7 @@ final class HttpMessageParser
 
         $read['headers'] = $this->headers;
         $read['keep_alive'] = $this->keepAlive;
+        $read['http_method'] = $this->httpMethod;
         $read['raw_size'] = $this->headLength + $read['params_size'];
 
         return $read;
@@ -177,6 +192,7 @@ final class HttpMessageParser
         if ($type !== 'GET' && $type !== 'POST') {
             throw new HttpReaderException(501, 'Not Implemented');
         }
+        $this->httpMethod = $type;
 
         $lineEnd = strpos($head, "\r");
         $urlVersion = substr($head, $space + 1, $lineEnd - $space - 1);

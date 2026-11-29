@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace LaraGram\Server\Http;
 
 use LaraGram\Server\Bot\ClientManager;
+use LaraGram\Server\Websocket\Connection as WebsocketConnection;
+use LaraGram\Server\Websocket\HandshakeException;
+use LaraGram\Server\Websocket\Protocol;
 
 /**
  * Answers one Bot API HTTP request: a port of telegram_bot_api::HttpConnection
@@ -102,6 +105,12 @@ final class HttpConnection
         );
         $query->rawSize = $read['raw_size'];
 
+        if ($query->method() === 'subscribewebsocket' && Protocol::isUpgradeRequest($read['headers'])) {
+            $this->handleSubscription($query, $read, $connection);
+
+            return;
+        }
+
         try {
             $this->clientManager->send($query);
             $query->wait();
@@ -113,8 +122,46 @@ final class HttpConnection
     }
 
     /**
+     * subscribeWebsocket: the request is handled like any request of the
+     * bot, and its success switches the connection to the WebSocket
+     * protocol, over which the subscription then runs. Errors are ordinary
+     * HTTP responses.
+     *
      * @param array<string, mixed> $read
      */
+    private function handleSubscription(Query $query, array $read, HttpInboundConnection $connection): void
+    {
+        try {
+            $acceptKey = Protocol::acceptKey($read['http_method'] ?? '', $read['headers']);
+        } catch (HandshakeException $e) {
+            $query->cleanup();
+            // RFC 6455 4.4: tell the client the version this server speaks
+            $this->sendResponse($connection, $read, $e->getCode(), Query::errorJson($e->getCode(), $e->getMessage()), 'application/json', 0,
+                $e->getCode() === 426 ? "Sec-WebSocket-Version: 13\r\n" : '');
+
+            return;
+        }
+
+        $websocket = new WebsocketConnection($connection, $this->clientManager->logger());
+        $query->websocket = $websocket;
+
+        try {
+            $this->clientManager->send($query);
+            $query->wait();
+        } finally {
+            $query->cleanup();
+        }
+
+        if ($query->httpStatusCode() !== 200) {
+            $this->sendResponse($connection, $read, $query->httpStatusCode(), $query->answerBody(), 'application/json', $query->retryAfter());
+
+            return;
+        }
+
+        $connection->upgrade($websocket);
+        $websocket->open(Protocol::handshakeResponse($acceptKey));
+    }
+
     /**
      * GET /file/bot<token>[/test]/<file_path> (--stream-files).
      *
@@ -146,9 +193,9 @@ final class HttpConnection
         $client->streamFile(RequestReader::urlDecode($filePath, false), $read, $connection);
     }
 
-    private function sendResponse(HttpInboundConnection $connection, array $read, int $status, string $content, string $contentType, int $retryAfter = 0): void
+    private function sendResponse(HttpInboundConnection $connection, array $read, int $status, string $content, string $contentType, int $retryAfter = 0, string $extraHeaders = ''): void
     {
-        $head = "HTTP/1.1 {$status} ".self::reason($status)."\r\nConnection: keep-alive\r\nContent-Type: {$contentType}\r\n";
+        $head = "HTTP/1.1 {$status} ".self::reason($status)."\r\nConnection: keep-alive\r\nContent-Type: {$contentType}\r\n".$extraHeaders;
         if ($retryAfter > 0) {
             $head .= "Retry-After: {$retryAfter}\r\n";
         }

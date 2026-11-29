@@ -825,7 +825,7 @@ final class RequestReader
     /**
      * td::mkdtemp: a new directory "<dir>/<prefix>XXXXXX".
      */
-    private static function makeTempDirectory(string $dir, string $prefix): ?string
+    public static function makeTempDirectory(string $dir, string $prefix): ?string
     {
         $base = realpath($dir === '' ? sys_get_temp_dir() : $dir);
         if ($base === false) {

@@ -415,6 +415,11 @@ final class ClientManager
         return [$activeCount, array_map(static fn (array $item): string => $item[1], array_slice($scores, 0, $maxCount))];
     }
 
+    public function logger(): \LaraGram\Log\LoggerInterface
+    {
+        return $this->parameters->logger;
+    }
+
     /**
      * @return array<string, Client>
      */

@@ -69,6 +69,9 @@ trait HandlesWebhook
     public function processSetWebhookQuery(Query $query): void
     {
         $newUrl = $query->method() === 'setwebhook' ? $query->arg('url') : '';
+        if ($newUrl !== '' && $this->failSubscriptionConflict($query)) {
+            return;
+        }
 
         $now = microtime(true);
         if ($newUrl !== '' && !$query->isInternal) {
