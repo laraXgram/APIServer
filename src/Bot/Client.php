@@ -45,6 +45,7 @@ use LaraGram\Server\Bot\Methods\StoryMethods;
 use LaraGram\Server\Bot\Methods\UserMethods;
 use LaraGram\Server\Bot\Methods\WidgetMethods;
 use LaraGram\Server\Objects\ChatId;
+use LaraGram\Server\Updates\UpdateLog;
 use LaraGram\Server\Updates\UpdateQueue;
 use LaraGram\Server\Updates\UpdateType;
 use LaraGram\MTProto\Auth\Authorization;
@@ -232,7 +233,7 @@ final class Client
         $this->filesDir = $this->parameters->filesDirectory.$suffix;
 
         $this->options = new FileStore($this->dir.'options');
-        $this->tqueue = new UpdateQueue(new FileStore($this->dir.'tqueue'));
+        $this->tqueue = $this->openUpdateQueue();
         $allowed = $this->options->get('allowed_update_types');
         $this->allowedUpdateTypes = $allowed === null ? UpdateType::DEFAULT_ALLOWED : (int) $allowed;
         $this->authorizationDate = (int) ($this->options->get('authorization_date') ?? -1);
@@ -300,6 +301,23 @@ final class Client
             $this->setOption('authorization_date', (string) $this->authorizationDate);
         }
         $this->loop();
+    }
+
+    /**
+     * The update queue, kept in the "tqueue.binlog" file of the bot. Earlier
+     * versions kept every update in a file of its own in "tqueue/"; those
+     * updates are moved into the log once.
+     */
+    private function openUpdateQueue(): UpdateQueue
+    {
+        $legacyDirectory = $this->dir.'tqueue';
+        $legacy = is_dir($legacyDirectory) ? new FileStore($legacyDirectory) : null;
+        $queue = new UpdateQueue(new UpdateLog($this->dir.'tqueue.binlog'), $legacy);
+        if ($legacy !== null) {
+            (new Filesystem())->deleteDirectory($legacyDirectory);
+        }
+
+        return $queue;
     }
 
     public function send(Query $query): void

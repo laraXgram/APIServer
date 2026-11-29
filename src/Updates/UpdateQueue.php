@@ -9,9 +9,8 @@ use LaraGram\MTProto\Contracts\Store;
 /**
  * The pending updates of one bot: a port of td::TQueue for a single queue.
  *
- * Every event is persisted under its own key and the queue tail under
- * "meta", so any MTProto store driver works and a restart resumes with the
- * same update identifiers.
+ * The queue lives in memory and is persisted in an {@see UpdateLog}, so a
+ * restart resumes with the same updates and update identifiers.
  */
 final class UpdateQueue
 {
@@ -27,13 +26,23 @@ final class UpdateQueue
 
     private int $totalEventLength = 0;
 
-    private int $savedHead = 0;
+    /** The log is rewritten once it is this large and mostly forgotten events. */
+    private const COMPACT_MIN_SIZE = 1 << 20;
 
-    private int $savedTail = 0;
-
-    public function __construct(private readonly Store $store)
+    /**
+     * @param Store|null $legacy the store earlier versions kept the queue in, one key per event;
+     *                           its events are moved into the log when the log is new
+     */
+    public function __construct(private readonly UpdateLog $log, ?Store $legacy = null)
     {
-        $this->load();
+        [$this->events, $this->tailId] = $log->replay();
+        foreach ($this->events as [$data]) {
+            $this->totalEventLength += strlen($data);
+        }
+
+        if ($legacy !== null && $this->events === [] && $this->tailId === 0) {
+            $this->importLegacy($legacy);
+        }
     }
 
     /**
@@ -50,6 +59,7 @@ final class UpdateQueue
         if ($this->tailId === 0 || $this->tailId + 1 >= self::MAX_ID) {
             if ($this->tailId !== 0) {
                 $this->clear(0);
+                $this->log->flush();
             }
             $this->tailId = random_int(2 * max(self::MAX_QUEUE_EVENTS, 1000000) + 1, intdiv(self::MAX_ID, 2));
         }
@@ -59,8 +69,7 @@ final class UpdateQueue
         $this->totalEventLength += $length;
         $this->tailId = $id + 1;
 
-        $this->store->put('e'.$id, json_encode([$data, $expiresAt, $extra], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
-        $this->saveMeta();
+        $this->log->push($id, $data, $expiresAt, $extra);
 
         return $id;
     }
@@ -97,12 +106,7 @@ final class UpdateQueue
         }
 
         if ($forgetPrevious) {
-            foreach ($this->events as $id => $_) {
-                if ($id >= $fromId) {
-                    break;
-                }
-                $this->remove($id);
-            }
+            $this->forgetBefore($fromId);
         }
 
         $result = [];
@@ -115,6 +119,7 @@ final class UpdateQueue
                 [$data, $expiresAt, $extra] = $this->events[$id];
                 if ($expiresAt < $now) {
                     $this->remove($id);
+                    $this->log->forget($id);
                     continue;
                 }
                 if (count($result) === $limit) {
@@ -129,6 +134,7 @@ final class UpdateQueue
                 }
                 if ($expiresAt < $now) {
                     $this->remove($id);
+                    $this->log->forget($id);
                     continue;
                 }
                 if (count($result) === $limit) {
@@ -138,16 +144,37 @@ final class UpdateQueue
             }
         }
 
-        $this->saveMeta();
+        $this->compactIfWasteful();
 
         return [$result, count($this->events)];
+    }
+
+    /**
+     * Forget every event before $id (the offset of getUpdates).
+     */
+    public function forgetBefore(int $id): void
+    {
+        $removed = false;
+        foreach ($this->events as $eventId => $_) {
+            if ($eventId >= $id) {
+                break;
+            }
+            $this->remove($eventId);
+            $removed = true;
+        }
+
+        if ($removed) {
+            $this->log->forgetBefore($id);
+            $this->compactIfWasteful();
+        }
     }
 
     public function forget(int $id): void
     {
         if (isset($this->events[$id])) {
             $this->remove($id);
-            $this->saveMeta();
+            $this->log->forget($id);
+            $this->compactIfWasteful();
         }
     }
 
@@ -157,6 +184,9 @@ final class UpdateQueue
     public function clear(int $keepCount): void
     {
         $drop = count($this->events) - $keepCount;
+        if ($drop <= 0) {
+            return;
+        }
         foreach ($this->events as $id => $_) {
             if ($drop-- <= 0) {
                 break;
@@ -164,7 +194,8 @@ final class UpdateQueue
             $this->remove($id);
         }
 
-        $this->saveMeta();
+        $this->log->forgetBefore($this->getHead());
+        $this->compactIfWasteful();
     }
 
     /**
@@ -176,12 +207,13 @@ final class UpdateQueue
         foreach ($this->events as $id => [, $expiresAt]) {
             if ($expiresAt < $now) {
                 $this->remove($id);
+                $this->log->forget($id);
                 $deleted++;
             }
         }
 
         if ($deleted > 0) {
-            $this->saveMeta();
+            $this->compactIfWasteful();
         }
 
         return $deleted;
@@ -192,37 +224,37 @@ final class UpdateQueue
      */
     public function destroy(): void
     {
-        foreach (array_keys($this->events) as $id) {
-            $this->store->forget('e'.$id);
-        }
         $this->events = [];
         $this->totalEventLength = 0;
         $this->tailId = 0;
-        $this->store->forget('meta');
+        $this->log->delete();
     }
 
     private function remove(int $id): void
     {
         $this->totalEventLength -= strlen($this->events[$id][0]);
         unset($this->events[$id]);
-        $this->store->forget('e'.$id);
     }
 
-    private function saveMeta(): void
+    /**
+     * Rewrite the log once forgotten events make up most of it.
+     */
+    private function compactIfWasteful(): void
     {
-        $head = $this->getHead();
-        if ($head === $this->savedHead && $this->tailId === $this->savedTail) {
-            return;
+        $size = $this->log->size();
+        $live = count($this->events) * UpdateLog::PUSH_OVERHEAD + $this->totalEventLength;
+        if ($size >= self::COMPACT_MIN_SIZE && $size > 2 * $live) {
+            $this->log->rewrite($this->tailId, $this->events);
         }
-
-        $this->savedHead = $head;
-        $this->savedTail = $this->tailId;
-        $this->store->put('meta', $this->tailId.':'.$head);
     }
 
-    private function load(): void
+    /**
+     * Move the events of the store earlier versions kept the queue in
+     * ("meta" = "<tail>:<head>", one "e<id>" key per event) into the log.
+     */
+    private function importLegacy(Store $store): void
     {
-        $meta = $this->store->get('meta');
+        $meta = $store->get('meta');
         if ($meta === null || !str_contains($meta, ':')) {
             return;
         }
@@ -232,27 +264,25 @@ final class UpdateQueue
             return;
         }
 
-        // Events pushed after the last meta write: the tail moves on while keys exist.
-        while ($this->store->has('e'.$tail)) {
+        // events pushed after the last meta write: the tail moves on while keys exist
+        while ($store->has('e'.$tail)) {
             $tail++;
         }
 
-        $this->tailId = $tail;
-        $this->savedHead = $head;
-        $this->savedTail = $tail;
-
         for ($id = $head; $id < $tail; $id++) {
-            $raw = $this->store->get('e'.$id);
+            $raw = $store->get('e'.$id);
             if ($raw === null) {
                 continue;
             }
             $event = json_decode($raw, true);
             if (!is_array($event) || count($event) !== 3) {
-                $this->store->forget('e'.$id);
                 continue;
             }
             $this->events[$id] = [(string) $event[0], (int) $event[1], (int) $event[2]];
             $this->totalEventLength += strlen((string) $event[0]);
         }
+        $this->tailId = $tail;
+
+        $this->log->rewrite($this->tailId, $this->events);
     }
 }
