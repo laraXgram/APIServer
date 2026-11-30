@@ -11,11 +11,13 @@ use LaraGram\Server\Storage\LogWriter;
  * happened to the queue, replayed at start-up (like the binlog TDLib keeps
  * its TQueue in).
  *
- * A queued update is written at once, so it is on disk before the update
- * state that skips it is saved. Forgetting updates only costs a few bytes;
- * those records are collected and written together once the current event
- * loop iteration ends, so confirming a hundred updates is a single write.
- * A crash before that write only means the updates are delivered again.
+ * Records are collected and written together once the current event loop
+ * iteration ends, so queuing or confirming a hundred updates is a single
+ * write. The bot's database, which holds the update state that skips a
+ * queued update, writes this log first ({@see LogWriter::writeAfter()}): a
+ * crash loses an update only with the state that skips it, so Telegram sends
+ * it again. A crash before forgetting updates is written only means they are
+ * delivered again.
  *
  * Every queued update carries a checksum: a record cut short by a crash is
  * dropped with everything after it when the log is replayed. The queue
@@ -103,8 +105,15 @@ final class UpdateLog
 
     public function push(int $id, string $data, int $expiresAt, int $extra): void
     {
-        // on disk before the update state that skips this update is saved
-        $this->writer->append(self::pushRecord($id, $data, $expiresAt, $extra), true);
+        $this->writer->append(self::pushRecord($id, $data, $expiresAt, $extra));
+    }
+
+    /**
+     * The writer of the log, for logs that are to be written after it.
+     */
+    public function writer(): LogWriter
+    {
+        return $this->writer;
     }
 
     public function forget(int $id): void

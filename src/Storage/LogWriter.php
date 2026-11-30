@@ -40,6 +40,9 @@ final class LogWriter
 
     private int $size = 0;
 
+    /** A log whose records are written before the records of this one. */
+    private ?self $after = null;
+
     public function __construct(private readonly string $path)
     {
     }
@@ -47,6 +50,15 @@ final class LogWriter
     public function path(): string
     {
         return $this->path;
+    }
+
+    /**
+     * Write the records of $log added so far before writing any of this
+     * log: what this log records may depend on them being on disk.
+     */
+    public function writeAfter(self $log): void
+    {
+        $this->after = $log;
     }
 
     /**
@@ -166,6 +178,7 @@ final class LogWriter
                     continue;
                 }
                 if ($this->replacement !== null) {
+                    $this->after?->flush();
                     $content = $this->replacement;
                     $waiters = $this->replacementWaiters;
                     $this->replacement = null;
@@ -181,6 +194,8 @@ final class LogWriter
                     break;
                 }
 
+                // what was added meanwhile to the log written first is written along
+                $this->after?->flush();
                 $bytes = $this->pending;
                 $waiters = $this->waiters;
                 $this->pending = '';

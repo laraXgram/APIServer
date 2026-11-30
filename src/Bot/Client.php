@@ -384,7 +384,10 @@ final class Client
     {
         $legacyDirectory = $this->dir.'tqueue';
         $legacy = is_dir($legacyDirectory) ? new FileStore($legacyDirectory) : null;
-        $queue = new UpdateQueue(new UpdateLog($this->dir.'tqueue.binlog'), $legacy);
+        $log = new UpdateLog($this->dir.'tqueue.binlog');
+        // the update state in the database may skip queued updates: they are written first
+        $this->database?->writeAfter($log->writer());
+        $queue = new UpdateQueue($log, $legacy);
         if ($legacy !== null) {
             (new Filesystem())->deleteDirectory($legacyDirectory);
         }

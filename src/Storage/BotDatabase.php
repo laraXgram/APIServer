@@ -51,6 +51,15 @@ final class BotDatabase
         $this->load($path);
     }
 
+    /**
+     * Write the records of $log added so far before writing any of this
+     * database: it holds the update state, which may skip queued updates.
+     */
+    public function writeAfter(LogWriter $log): void
+    {
+        $this->writer->writeAfter($log);
+    }
+
     public function get(string $key): ?string
     {
         return $this->values[$key] ?? null;
