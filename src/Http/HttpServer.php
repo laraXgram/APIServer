@@ -47,6 +47,8 @@ final class HttpServer
             'enable_coroutine' => true,
             'hook_flags' => SWOOLE_HOOK_ALL,
             'send_yield' => true,
+            // answers go out at once, not held back while an earlier piece is unacknowledged
+            'open_tcp_nodelay' => true,
             'heartbeat_check_interval' => 60,
             'heartbeat_idle_time' => self::IDLE_TIMEOUT,
             'max_wait_time' => 30,
