@@ -11,6 +11,7 @@ use LaraGram\Server\Http\Query;
 use LaraGram\Server\Updates\UpdateQueue;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
+use Swoole\Event;
 
 /**
  * subscribeWebsocket: the updates of a bot pushed over a WebSocket
@@ -41,6 +42,9 @@ final class Subscription implements Handler
     private const MAX_ACTIVE_REQUESTS = 1000;
 
     private Channel $wakeup;
+
+    /** A wake-up of the sender is on its way ({@see notify()}). */
+    private bool $wakeupScheduled = false;
 
     private bool $open = false;
 
@@ -107,13 +111,28 @@ final class Subscription implements Handler
     }
 
     /**
-     * New updates were queued.
+     * New updates were queued. The sender wakes up once the current event
+     * loop iteration ends, so the updates queued together go out together:
+     * in one write, confirmed by one ping.
      */
     public function notify(): void
     {
-        if ($this->open && $this->finishing === null && $this->wakeup->isEmpty()) {
-            $this->wakeup->push(true);
+        if (!$this->open || $this->finishing !== null || $this->wakeupScheduled) {
+            return;
         }
+
+        $this->wakeupScheduled = true;
+        Event::defer(function (): void {
+            $this->wakeupScheduled = false;
+            if (!$this->ended && $this->wakeup->isEmpty()) {
+                // a channel is pushed to from a coroutine
+                Coroutine::create(function (): void {
+                    if (!$this->ended && $this->wakeup->isEmpty()) {
+                        $this->wakeup->push(true);
+                    }
+                });
+            }
+        });
     }
 
     /**
