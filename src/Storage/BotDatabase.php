@@ -222,9 +222,10 @@ final class BotDatabase
             return;
         }
 
+        // nothing is read past the end of the file, whatever a damaged record claims
+        $fileSize = (int) (fstat($handle)['size'] ?? 0);
         $offset = strlen(self::MAGIC);
         $consumed = 0;
-        $eof = false;
         while (true) {
             $available = strlen($buffer) - $offset;
             $record = $this->readRecord($buffer, $offset, $available);
@@ -232,19 +233,25 @@ final class BotDatabase
                 $offset += $record;
                 continue;
             }
-            if ($record < 0 || $eof) {
+            if ($record < 0) {
                 break;
             }
+
             // more of the file is needed for the next record
             $consumed += $offset;
             $buffer = substr($buffer, $offset);
             $offset = 0;
-            $chunk = fread($handle, max(self::READ_CHUNK, $this->recordLength($buffer)));
-            if ($chunk === false || $chunk === '') {
-                $eof = true;
-            } else {
-                $buffer .= $chunk;
+            $left = $fileSize - $consumed - strlen($buffer);
+            $needed = $this->recordLength($buffer);
+            if ($left <= 0 || $consumed + $needed > $fileSize) {
+                // cut short, or a length no record of this file can have
+                break;
             }
+            $chunk = fread($handle, min($left, max(self::READ_CHUNK, $needed - strlen($buffer))));
+            if ($chunk === false || $chunk === '') {
+                break;
+            }
+            $buffer .= $chunk;
         }
         fclose($handle);
 
