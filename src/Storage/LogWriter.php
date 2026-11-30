@@ -43,6 +43,9 @@ final class LogWriter
     /** A log whose records are written before the records of this one. */
     private ?self $after = null;
 
+    /** Changes with every replacement: bytes still being written went to a file being replaced. */
+    private int $generation = 0;
+
     public function __construct(private readonly string $path)
     {
     }
@@ -121,6 +124,7 @@ final class LogWriter
      */
     public function replace(string $content, bool $wait = false): void
     {
+        $this->generation++;
         $this->pending = '';
         $this->replacement = $content;
         $this->size = strlen($content);
@@ -171,6 +175,10 @@ final class LogWriter
         $this->busy = true;
         try {
             while (true) {
+                // the log written first may yield: what to write is decided after it,
+                // so a replacement asked for meanwhile is not overtaken
+                $this->after?->flush();
+
                 if ($this->deleteRequested) {
                     $this->deleteRequested = false;
                     $this->closeHandle();
@@ -178,12 +186,16 @@ final class LogWriter
                     continue;
                 }
                 if ($this->replacement !== null) {
-                    $this->after?->flush();
                     $content = $this->replacement;
                     $waiters = $this->replacementWaiters;
                     $this->replacement = null;
                     $this->replacementWaiters = [];
-                    $this->writeFile($content);
+                    if (!$this->writeFile($content)) {
+                        // tried again with the next write; the current file stays whole meanwhile
+                        $this->replacement ??= $content;
+                        self::release($waiters);
+                        break;
+                    }
                     self::release($waiters);
                     continue;
                 }
@@ -194,13 +206,16 @@ final class LogWriter
                     break;
                 }
 
-                // what was added meanwhile to the log written first is written along
-                $this->after?->flush();
                 $bytes = $this->pending;
                 $waiters = $this->waiters;
                 $this->pending = '';
                 $this->waiters = [];
-                $this->appendBytes($bytes);
+                if (!$this->appendBytes($bytes)) {
+                    // kept for the next write, ahead of what came since
+                    $this->pending = $bytes.$this->pending;
+                    self::release($waiters);
+                    break;
+                }
                 self::release($waiters);
             }
         } finally {
@@ -218,32 +233,57 @@ final class LogWriter
         }
     }
 
-    private function appendBytes(string $bytes): void
+    /**
+     * Append whole records: a write cut short is undone, so the records
+     * after it never start in the middle of one.
+     */
+    private function appendBytes(string $bytes): bool
     {
+        $generation = $this->generation;
         if ($this->handle === null) {
             $handle = @fopen($this->path, 'ab');
             if ($handle === false) {
-                return;
+                return false;
             }
             @chmod($this->path, 0600);
             $this->handle = $handle;
         }
 
-        if (@fwrite($this->handle, $bytes) === strlen($bytes)) {
-            $this->size += strlen($bytes);
+        $start = $this->size;
+        $length = strlen($bytes);
+        $written = 0;
+        while ($written < $length) {
+            $count = @fwrite($this->handle, $written === 0 ? $bytes : substr($bytes, $written));
+            if ($count === false || $count === 0) {
+                if ($generation === $this->generation) {
+                    @ftruncate($this->handle, $start);
+                }
+                $this->closeHandle();
+
+                return false;
+            }
+            $written += $count;
         }
+
+        // bytes written to a file being replaced are in its replacement already
+        if ($generation === $this->generation) {
+            $this->size += $length;
+        }
+
+        return true;
     }
 
-    private function writeFile(string $content): void
+    private function writeFile(string $content): bool
     {
         $this->closeHandle();
         $temporary = $this->path.'.tmp';
-        if (@file_put_contents($temporary, $content) === strlen($content)) {
-            @chmod($temporary, 0600);
-            @rename($temporary, $this->path);
-        } else {
-            @unlink($temporary);
+        // owner-only before it takes the place of the log: it holds the session
+        if (@file_put_contents($temporary, $content) === strlen($content) && @chmod($temporary, 0600) && @rename($temporary, $this->path)) {
+            return true;
         }
+        @unlink($temporary);
+
+        return false;
     }
 
     private function closeHandle(): void
