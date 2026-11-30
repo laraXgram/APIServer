@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LaraGram\Server\Updates;
 
+use LaraGram\Server\Storage\LogWriter;
+
 /**
  * The file an {@see UpdateQueue} is kept in: an append-only log of what
  * happened to the queue, replayed at start-up (like the binlog TDLib keeps
@@ -31,31 +33,11 @@ final class UpdateLog
     /** Type, identifier, expiry, extra, length, and the checksum after the data. */
     public const PUSH_OVERHEAD = 1 + 8 + 8 + 8 + 4 + 4;
 
-    /** @var resource|null */
-    private $handle = null;
-
-    private string $pending = '';
-
-    private bool $flushScheduled = false;
-
-    /** A caller is writing; see {@see commit()}. */
-    private bool $busy = false;
-
-    /** @var list<\Swoole\Coroutine\Channel> callers waiting for the records pending now */
-    private array $waiters = [];
-
-    /** The content the log is to be replaced with, when a rewrite is pending. */
-    private ?string $replacement = null;
-
-    /** @var list<\Swoole\Coroutine\Channel> */
-    private array $replacementWaiters = [];
-
-    private bool $deleteRequested = false;
-
-    private int $size = 0;
+    private LogWriter $writer;
 
     public function __construct(private readonly string $path)
     {
+        $this->writer = new LogWriter($path);
     }
 
     /**
@@ -114,29 +96,20 @@ final class UpdateLog
             }
         }
 
-        if ($offset < $length) {
-            // a record cut short by a crash, or garbage: keep what was read before it
-            $handle = @fopen($this->path, 'r+b');
-            if ($handle !== false) {
-                ftruncate($handle, $offset);
-                fclose($handle);
-            }
-        }
-        $this->size = $offset;
+        $this->writer->opened($offset);
 
         return [$events, $tail];
     }
 
     public function push(int $id, string $data, int $expiresAt, int $extra): void
     {
-        $this->pending .= self::pushRecord($id, $data, $expiresAt, $extra);
         // on disk before the update state that skips this update is saved
-        $this->commit(true);
+        $this->writer->append(self::pushRecord($id, $data, $expiresAt, $extra), true);
     }
 
     public function forget(int $id): void
     {
-        $this->append(self::FORGET.pack('J', $id));
+        $this->writer->append(self::FORGET.pack('J', $id));
     }
 
     /**
@@ -144,7 +117,7 @@ final class UpdateLog
      */
     public function forgetBefore(int $id): void
     {
-        $this->append(self::FORGET_BEFORE.pack('J', $id));
+        $this->writer->append(self::FORGET_BEFORE.pack('J', $id));
     }
 
     /**
@@ -152,7 +125,7 @@ final class UpdateLog
      */
     public function size(): int
     {
-        return $this->size + strlen($this->pending);
+        return $this->writer->size();
     }
 
     /**
@@ -168,13 +141,7 @@ final class UpdateLog
             $content .= self::pushRecord($id, $data, $expiresAt, $extra);
         }
 
-        $this->pending = '';
-        $this->replacement = $content;
-        $this->size = strlen($content);
-        // the callers waiting for their records are served by the new content
-        $this->replacementWaiters = array_merge($this->replacementWaiters, $this->waiters);
-        $this->waiters = [];
-        $this->commit(false);
+        $this->writer->replace($content);
     }
 
     /**
@@ -182,7 +149,7 @@ final class UpdateLog
      */
     public function flush(): void
     {
-        $this->commit(false);
+        $this->writer->flush();
     }
 
     /**
@@ -190,19 +157,7 @@ final class UpdateLog
      */
     public function delete(): void
     {
-        $this->pending = '';
-        $this->replacement = null;
-        $this->deleteRequested = true;
-        $this->size = 0;
-        $this->commit(false);
-    }
-
-    public function __destruct()
-    {
-        $this->commit(false);
-        if ($this->handle !== null) {
-            @fclose($this->handle);
-        }
+        $this->writer->delete();
     }
 
     private static function pushRecord(int $id, string $data, int $expiresAt, int $extra): string
@@ -210,128 +165,5 @@ final class UpdateLog
         $record = self::PUSH.pack('JJJN', $id, $expiresAt, $extra, strlen($data)).$data;
 
         return $record.pack('N', crc32($record));
-    }
-
-    private function append(string $record): void
-    {
-        $this->pending .= $record;
-        if ($this->flushScheduled || $this->busy) {
-            return;
-        }
-
-        if (class_exists(\Swoole\Event::class, false) && \Swoole\Coroutine::getCid() !== -1) {
-            $this->flushScheduled = true;
-            \Swoole\Event::defer(function (): void {
-                $this->flushScheduled = false;
-                $this->commit(false);
-            });
-
-            return;
-        }
-
-        $this->commit(false);
-    }
-
-    /**
-     * Write what is pending. File operations yield to other coroutines
-     * under Swoole's hooks, so one caller at a time writes: what others add
-     * meanwhile is written by it right after, all in one write (a group
-     * commit), and with $wait they return once it is written.
-     */
-    private function commit(bool $wait): void
-    {
-        if ($this->busy) {
-            if ($wait && \Swoole\Coroutine::getCid() !== -1) {
-                $waiter = new \Swoole\Coroutine\Channel(1);
-                $this->waiters[] = $waiter;
-                $waiter->pop();
-            }
-
-            return;
-        }
-
-        $this->busy = true;
-        try {
-            while (true) {
-                if ($this->deleteRequested) {
-                    $this->deleteRequested = false;
-                    $this->closeHandle();
-                    @unlink($this->path);
-                    continue;
-                }
-                if ($this->replacement !== null) {
-                    $content = $this->replacement;
-                    $waiters = $this->replacementWaiters;
-                    $this->replacement = null;
-                    $this->replacementWaiters = [];
-                    $this->replace($content);
-                    self::release($waiters);
-                    continue;
-                }
-                if ($this->pending === '') {
-                    // what the remaining callers waited for was written or replaced (a deleted log)
-                    self::release($this->waiters);
-                    $this->waiters = [];
-                    break;
-                }
-
-                $bytes = $this->pending;
-                $waiters = $this->waiters;
-                $this->pending = '';
-                $this->waiters = [];
-                $this->appendBytes($bytes);
-                self::release($waiters);
-            }
-        } finally {
-            $this->busy = false;
-        }
-    }
-
-    /**
-     * @param list<\Swoole\Coroutine\Channel> $waiters
-     */
-    private static function release(array $waiters): void
-    {
-        foreach ($waiters as $waiter) {
-            $waiter->push(true);
-        }
-    }
-
-    private function appendBytes(string $bytes): void
-    {
-        if ($this->handle === null) {
-            $handle = @fopen($this->path, 'ab');
-            if ($handle === false) {
-                return;
-            }
-            @chmod($this->path, 0600);
-            $this->handle = $handle;
-        }
-
-        if (@fwrite($this->handle, $bytes) === strlen($bytes)) {
-            $this->size += strlen($bytes);
-        }
-    }
-
-    private function replace(string $content): void
-    {
-        $this->closeHandle();
-        $temporary = $this->path.'.tmp';
-        if (@file_put_contents($temporary, $content) === strlen($content)) {
-            @chmod($temporary, 0600);
-            @rename($temporary, $this->path);
-        } else {
-            @unlink($temporary);
-        }
-    }
-
-    private function closeHandle(): void
-    {
-        if ($this->handle !== null) {
-            // forget the handle before closing it: closing yields under Swoole's hooks
-            $handle = $this->handle;
-            $this->handle = null;
-            @fclose($handle);
-        }
     }
 }

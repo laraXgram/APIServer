@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace LaraGram\Server\Bot;
 
 use LaraGram\Filesystem\Filesystem;
-use LaraGram\MTProto\Contracts\Store;
 use LaraGram\MTProto\Store\FileStore;
 use LaraGram\Server\Bot\Concerns\BuildsRequests;
 use LaraGram\Server\Bot\Concerns\ForwardsMessages;
@@ -58,6 +57,9 @@ use LaraGram\Server\Foundation\ServerParameters;
 use LaraGram\Server\Generated\MethodTable;
 use LaraGram\Server\Http\Query;
 use LaraGram\Server\Stats\BotStatActor;
+use LaraGram\Server\Storage\BotDatabase;
+use LaraGram\Server\Storage\ChatInfoCache;
+use LaraGram\Server\Storage\DatabaseStore;
 use LaraGram\Server\Objects\JsonUser;
 use LaraGram\Server\Td\PollManager;
 use Swoole\Coroutine;
@@ -130,8 +132,11 @@ final class Client
     /** UserManager::get_service_notifications_user_id */
     private const SERVICE_NOTIFICATIONS_USER_ID = 777000;
 
-    /** Persistent per-bot options (TDLib keeps them in its own database). */
-    private ?Store $options = null;
+    /** Everything the bot keeps besides its update queue ({@see openStorage()}). */
+    private ?BotDatabase $database = null;
+
+    /** The users and chats the bot knows, kept in its database. */
+    private ?ChatInfoCache $chats = null;
 
     private float $startTime = 0.0;
 
@@ -144,8 +149,6 @@ final class Client
     private string $filesDir = '';
 
     private ?MTProtoClient $td = null;
-
-    private ?FileStore $chatInfoDb = null;
 
     private ?PumpLoop $pump = null;
 
@@ -184,18 +187,6 @@ final class Client
     private ?array $appConfig = null;
 
     private int $appConfigTime = 0;
-
-    /** @var array<int, array<string, mixed>> TL `user` objects by id */
-    private array $users = [];
-
-    /** @var array<int, array<string, mixed>> TL `chat`/`chatForbidden` objects (basic groups) by id */
-    private array $basicGroups = [];
-
-    /** @var array<int, array<string, mixed>> TL `channel`/`channelForbidden` objects (supergroups, channels) by id */
-    private array $channels = [];
-
-    /** @var array<int, array{title: string}> community id => community */
-    private array $communities = [];
 
     public function __construct(
         private readonly ClientManager $manager,
@@ -238,16 +229,91 @@ final class Client
         $this->dir = $this->parameters->workingDirectory.$suffix;
         $this->filesDir = $this->parameters->filesDirectory.$suffix;
 
-        $this->options = new FileStore($this->dir.'options');
-        $this->tqueue = $this->openUpdateQueue();
-        $allowed = $this->options->get('allowed_update_types');
-        $this->allowedUpdateTypes = $allowed === null ? UpdateType::DEFAULT_ALLOWED : (int) $allowed;
-        $this->authorizationDate = (int) ($this->options->get('authorization_date') ?? -1);
-        $this->chatInfoDb = new FileStore($this->dir.'chat_info_db');
-        $this->loadChatInfo();
-        $this->seedSpecialUsers();
+        $this->openStorage();
 
         Coroutine::create(fn () => $this->authorize());
+    }
+
+    /**
+     * The files of the bot: "bot.binlog" with everything but the update
+     * queue, which is in "tqueue.binlog", and "bot.lock" while it runs.
+     */
+    private function openStorage(): void
+    {
+        (new Filesystem())->ensureDirectoryExists($this->dir, 0700);
+        $this->database = new BotDatabase($this->dir.'bot.binlog');
+        $this->importLegacyStorage();
+        $this->chats = new ChatInfoCache($this->database);
+
+        $this->tqueue = $this->openUpdateQueue();
+        $allowed = $this->getOption('allowed_update_types');
+        $this->allowedUpdateTypes = $allowed === null ? UpdateType::DEFAULT_ALLOWED : (int) $allowed;
+        $this->authorizationDate = (int) ($this->getOption('authorization_date') ?? -1);
+        $this->seedSpecialUsers();
+    }
+
+    /**
+     * Earlier versions kept each option, user, chat and downloaded file in
+     * a file of its own, and the MTProto session, update state and peers in
+     * files next to them. They are moved into the database once; a crash in
+     * between only means they are moved again.
+     */
+    private function importLegacyStorage(): void
+    {
+        $values = [];
+        $legacy = [];
+        foreach (['options' => 'o:', 'chat_info_db' => '', 'files_db' => 'f:'] as $directory => $prefix) {
+            if (!is_dir($this->dir.$directory)) {
+                continue;
+            }
+            $legacy[] = $this->dir.$directory;
+            foreach (glob($this->dir.$directory.'/*') ?: [] as $path) {
+                $value = @file_get_contents($path);
+                if ($value !== false && $directory === 'chat_info_db') {
+                    $value = ChatInfoCache::repack($value) ?? false;
+                }
+                if ($value !== false) {
+                    $values[$prefix.basename($path)] = $value;
+                }
+            }
+        }
+        foreach ([self::SESSION_NAME.'.session' => 's:', self::SESSION_NAME.'_updates.json' => 't:'] as $file => $prefix) {
+            if (is_file($this->dir.$file)) {
+                $legacy[] = $this->dir.$file;
+                $value = @file_get_contents($this->dir.$file);
+                if ($value !== false) {
+                    $values[$prefix.self::SESSION_NAME] = $value;
+                }
+            }
+        }
+        // the users and chats are in the chat info database already
+        if (is_file($this->dir.self::SESSION_NAME.'.peers')) {
+            $legacy[] = $this->dir.self::SESSION_NAME.'.peers';
+        }
+        if ($legacy === []) {
+            return;
+        }
+
+        $this->database->import($values);
+        $files = new Filesystem();
+        foreach ($legacy as $path) {
+            is_dir($path) ? $files->deleteDirectory($path) : @unlink($path);
+        }
+        $this->parameters->logger->info('Moved '.count($values)." stored values of bot{$this->botTokenId} into its database");
+    }
+
+    /**
+     * The options of the MTProto connection that keep its state in the bot's database.
+     *
+     * @return array<string, mixed>
+     */
+    private function mtprotoOptions(): array
+    {
+        return [
+            'session_store' => new DatabaseStore($this->database, 's:'),
+            'state_store' => new DatabaseStore($this->database, 't:'),
+            'peer_database' => new ChatPeers(fn (int $id) => $this->peerEntry($id), fn (array $users, array $chats) => $this->addEntities($users, $chats)),
+        ];
     }
 
     /**
@@ -260,7 +326,7 @@ final class Client
             $files->ensureDirectoryExists($this->dir, 0700);
             $files->ensureDirectoryExists($this->filesDir, 0700);
 
-            $this->td = new MTProtoClient($this->parameters->apiId, $this->parameters->apiHash, [
+            $this->td = new MTProtoClient($this->parameters->apiId, $this->parameters->apiHash, $this->mtprotoOptions() + [
                 'test_mode' => $this->isTestDc,
                 'session_dir' => $this->dir,
                 'use_pump' => true,
@@ -299,7 +365,7 @@ final class Client
             return;
         }
 
-        $username = JsonUser::activeUsernames($this->users[$this->myId])[0] ?? '';
+        $username = JsonUser::activeUsernames($this->getUser($this->myId) ?? [])[0] ?? '';
         $this->parameters->logger->warning("Logged in as @{$username}");
         $this->wasAuthorized = true;
         if ($this->authorizationDate <= 0) {
@@ -363,7 +429,7 @@ final class Client
     public function getServerBotInfo(): array
     {
         $colon = strpos($this->botToken, ':');
-        $user = $this->users[$this->myId] ?? null;
+        $user = $this->getUser($this->myId);
         if ($user !== null) {
             $username = (string) ($user['username'] ?? '');
         } elseif (!$this->wasAuthorized) {
@@ -521,8 +587,10 @@ final class Client
         while (!$this->cmdQueue->isEmpty()) {
             $this->failQueryClosing($this->cmdQueue->dequeue());
         }
+        $this->database?->flush();
 
         if ($this->loggingOut) {
+            $this->database?->destroy();
             (new Filesystem())->deleteDirectory($this->dir);
             if ($this->filesDir !== $this->dir) {
                 (new Filesystem())->deleteDirectory($this->filesDir);
@@ -795,7 +863,7 @@ final class Client
 
     public function getUser(int $userId): ?array
     {
-        return $this->users[$userId] ?? null;
+        return $this->chats?->get('u'.$userId);
     }
 
     /**
@@ -836,14 +904,10 @@ final class Client
         $type = $chat['_'] ?? '';
         if (!empty($chat['id']) && ($type === 'community' || $type === 'communityForbidden')) {
             // CommunityManager: the Bot API needs only the community name
-            if (!empty($chat['min']) && isset($this->communities[$chat['id']])) {
+            if (!empty($chat['min']) && $this->chats?->has('co'.$chat['id'])) {
                 return;
             }
-            $community = ['title' => (string) ($chat['title'] ?? '')];
-            if (($this->communities[$chat['id']] ?? null) !== $community) {
-                $this->communities[$chat['id']] = $community;
-                $this->saveChatInfo('co'.$chat['id'], $community);
-            }
+            $this->chats?->put('co'.$chat['id'], ['title' => (string) ($chat['title'] ?? '')]);
 
             return;
         }
@@ -852,56 +916,17 @@ final class Client
         }
 
         if ($type === 'chat' || $type === 'chatForbidden') {
-            if (($this->basicGroups[$chat['id']] ?? null) !== $chat) {
-                $this->basicGroups[$chat['id']] = $chat;
-                $this->saveChatInfo('c'.$chat['id'], $chat);
-            }
+            $this->chats?->put('c'.$chat['id'], $chat);
 
             return;
         }
 
         // A "min" channel carries a partial profile; keep the full one we have.
-        if (!empty($chat['min']) && isset($this->channels[$chat['id']])) {
+        if (!empty($chat['min']) && $this->chats?->has('ch'.$chat['id'])) {
             return;
         }
 
-        if (($this->channels[$chat['id']] ?? null) !== $chat) {
-            $this->channels[$chat['id']] = $chat;
-            $this->saveChatInfo('ch'.$chat['id'], $chat);
-        }
-    }
-
-    /**
-     * The chat info database (use_chat_info_database): users and chats survive restarts.
-     */
-    private function loadChatInfo(): void
-    {
-        foreach (glob($this->dir.'chat_info_db/*') ?: [] as $path) {
-            $key = basename($path);
-            $value = @unserialize((string) @file_get_contents($path), ['allowed_classes' => false]);
-            if (!is_array($value) || preg_match('/^(u|c|ch|co)(\d+)$/', $key, $match) !== 1) {
-                continue;
-            }
-            $id = (int) $match[2];
-            match ($match[1]) {
-                'u' => $this->users[$id] = $value,
-                'c' => $this->basicGroups[$id] = $value,
-                'ch' => $this->channels[$id] = $value,
-                'co' => $this->communities[$id] = $value,
-            };
-        }
-    }
-
-    /**
-     * @param array<string, mixed> $value
-     */
-    private function saveChatInfo(string $key, array $value): void
-    {
-        try {
-            $this->chatInfoDb?->put($key, serialize($value));
-        } catch (\Throwable $e) {
-            $this->parameters->logger->warning("Can't save chat info {$key}: {$e->getMessage()}");
-        }
+        $this->chats?->put('ch'.$chat['id'], $chat);
     }
 
     /**
@@ -909,7 +934,7 @@ final class Client
      */
     public function getBasicGroup(int $chatId): ?array
     {
-        return $this->basicGroups[$chatId] ?? null;
+        return $this->chats?->get('c'.$chatId);
     }
 
     /**
@@ -917,7 +942,7 @@ final class Client
      */
     public function getChannel(int $channelId): ?array
     {
-        return $this->channels[$channelId] ?? null;
+        return $this->chats?->get('ch'.$channelId);
     }
 
     /**
@@ -925,7 +950,7 @@ final class Client
      */
     public function getCommunityName(int $communityId): string
     {
-        return $this->communities[$communityId]['title'] ?? '';
+        return $this->chats?->get('co'.$communityId)['title'] ?? '';
     }
 
     /**
@@ -938,14 +963,11 @@ final class Client
         }
 
         // A "min" user carries a partial profile; keep the full one we have.
-        if (!empty($user['min']) && isset($this->users[$user['id']])) {
+        if (!empty($user['min']) && $this->chats?->has('u'.$user['id'])) {
             return;
         }
 
-        if (($this->users[$user['id']] ?? null) !== $user) {
-            $this->users[$user['id']] = $user;
-            $this->saveChatInfo('u'.$user['id'], $user);
-        }
+        $this->chats?->put('u'.$user['id'], $user);
     }
 
     /**
@@ -1002,7 +1024,7 @@ final class Client
      */
     public function inputChannel(int $channelId): array
     {
-        return ['_' => 'inputChannel', 'channel_id' => $channelId, 'access_hash' => (int) ($this->channels[$channelId]['access_hash'] ?? 0)];
+        return ['_' => 'inputChannel', 'channel_id' => $channelId, 'access_hash' => (int) ($this->getChannel($channelId)['access_hash'] ?? 0)];
     }
 
     /**
@@ -1014,12 +1036,44 @@ final class Client
             return ['_' => 'inputUserSelf'];
         }
 
-        return ['_' => 'inputUser', 'user_id' => $userId, 'access_hash' => (int) ($this->users[$userId]['access_hash'] ?? 0)];
+        return ['_' => 'inputUser', 'user_id' => $userId, 'access_hash' => (int) ($this->getUser($userId)['access_hash'] ?? 0)];
+    }
+
+    private function getOption(string $name): ?string
+    {
+        return $this->database?->get('o:'.$name);
     }
 
     private function setOption(string $name, ?string $value): void
     {
-        $value === null ? $this->options?->forget($name) : $this->options?->put($name, $value);
+        $value === null ? $this->database?->delete('o:'.$name) : $this->database?->set('o:'.$name, $value);
+    }
+
+    /**
+     * The entry of a user or chat for the MTProto peer cache ({@see ChatPeers}).
+     *
+     * @return array<string, mixed>|null
+     */
+    private function peerEntry(int $id): ?array
+    {
+        $channel = $this->getChannel($id);
+        if ($channel !== null) {
+            return ['id' => $id, 'access_hash' => (int) ($channel['access_hash'] ?? 0), 'type' => empty($channel['megagroup']) ? 'channel' : 'supergroup',
+                'username' => $channel['username'] ?? null, 'phone' => null, 'first_name' => $channel['title'] ?? null, 'last_name' => null, 'updated_at' => 0];
+        }
+        $user = $this->getUser($id);
+        if ($user !== null) {
+            return ['id' => $id, 'access_hash' => (int) ($user['access_hash'] ?? 0), 'type' => empty($user['bot']) ? 'user' : 'bot',
+                'username' => $user['username'] ?? null, 'phone' => $user['phone'] ?? null, 'first_name' => $user['first_name'] ?? null,
+                'last_name' => $user['last_name'] ?? null, 'updated_at' => 0];
+        }
+        $group = $this->getBasicGroup($id);
+        if ($group !== null) {
+            return ['id' => $id, 'access_hash' => 0, 'type' => 'chat', 'username' => null, 'phone' => null, 'first_name' => $group['title'] ?? null,
+                'last_name' => null, 'updated_at' => 0];
+        }
+
+        return null;
     }
 
     /**
@@ -1036,9 +1090,7 @@ final class Client
         ];
 
         foreach ($special as $user) {
-            if (!isset($this->users[$user['id']])) {
-                $this->users[$user['id']] = array_filter(['_' => 'user'] + $user, static fn ($v) => $v !== null && $v !== false);
-            }
+            $this->chats->putTransient('u'.$user['id'], array_filter(['_' => 'user'] + $user, static fn ($v) => $v !== null && $v !== false));
         }
     }
 

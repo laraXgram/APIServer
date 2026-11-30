@@ -6,7 +6,6 @@ namespace LaraGram\Server\Bot\Methods;
 
 use LaraGram\Filesystem\Filesystem;
 use LaraGram\MTProto\Foundation\FileDecoder;
-use LaraGram\MTProto\Store\FileStore;
 use LaraGram\Server\Bot\QueryError;
 use LaraGram\Server\Files\BoundedFileDecoder;
 use LaraGram\Server\Files\FileIdException;
@@ -31,8 +30,6 @@ trait FileMethods
     private const MAX_DOWNLOAD_FILE_SIZE = 20 << 20;
 
     /** Downloaded files: file unique id → path relative to the files directory. */
-    private ?FileStore $downloadedFiles = null;
-
     /** @var array<string, \Swoole\Coroutine\Channel> unique id → downloads in progress */
     private array $fileDownloads = [];
 
@@ -112,20 +109,15 @@ trait FileMethods
         $query->answerQuery($object);
     }
 
-    private function downloadedFiles(): FileStore
-    {
-        return $this->downloadedFiles ??= new FileStore($this->dir.'files_db');
-    }
-
     private function getDownloadedFilePath(string $uniqueId): ?string
     {
-        $path = $this->downloadedFiles()->get($uniqueId);
+        $path = $this->database?->get('f:'.$uniqueId);
         if ($path === null) {
             return null;
         }
         if (!is_file($this->filesDir.$path)) {
             // deleted by the storage clean-up: download it again
-            $this->downloadedFiles()->forget($uniqueId);
+            $this->database?->delete('f:'.$uniqueId);
 
             return null;
         }
@@ -200,7 +192,7 @@ trait FileMethods
         $files->ensureDirectoryExists($this->filesDir.$dir, 0750);
         $suffix = $extension === '' ? '' : '.'.$extension;
         while (true) {
-            $permFileId = (int) ($this->options?->get('perm_file_id') ?? 0);
+            $permFileId = (int) ($this->getOption('perm_file_id') ?? 0);
             $this->setOption('perm_file_id', (string) ($permFileId + 1));
             $path = $dir.'file_'.$permFileId.$suffix;
             if (!file_exists($this->filesDir.$path)) {
@@ -211,7 +203,7 @@ trait FileMethods
             @unlink($tempPath);
             throw new QueryError(400, 'Bad Request: wrong file_id or the file is temporarily unavailable');
         }
-        $this->downloadedFiles()->put($uniqueId, $path);
+        $this->database?->set('f:'.$uniqueId, $path);
         $this->parameters->storageMonitor?->recordDownload(basename($this->filesDir), $size);
 
         return $path;
