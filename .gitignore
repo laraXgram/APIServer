@@ -5,6 +5,7 @@ src/Console/AssistCommand.php
 /node_modules
 /public/app.js.LICENSE.txt
 /vendor
+/tests
 composer.lock
 /phpunit.xml
 .phpunit.result.cache
