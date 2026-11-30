@@ -1368,6 +1368,12 @@ trait SendsMessages
     /**
      * The messages created by a request with the given random identifiers, in their order.
      *
+     * Telegram may schedule a message instead of sending it, as a video sent
+     * to a big chat while the video is processed. Its identifier is then one
+     * of the scheduled messages, which names another message among the sent
+     * ones, so the message is returned with message_id 0 until it is sent, as
+     * the official server returns it (Client::as_client_message_id_unchecked).
+     *
      * @param array<string, mixed> $result TL Updates
      * @param list<int> $randomIds
      * @return list<MessageInfo>
@@ -1382,14 +1388,17 @@ trait SendsMessages
 
         $idsByRandomId = [];
         $messages = [];
+        $scheduled = [];
         foreach ($updates as $update) {
             switch ($update['_'] ?? '') {
                 case 'updateMessageID':
                     $idsByRandomId[(int) $update['random_id']] = (int) $update['id'];
                     break;
+                case 'updateNewScheduledMessage':
+                    $scheduled[(int) ($update['message']['id'] ?? 0)] = true;
+                    // no break
                 case 'updateNewMessage':
                 case 'updateNewChannelMessage':
-                case 'updateNewScheduledMessage':
                     $messages[(int) ($update['message']['id'] ?? 0)] = $update['message'];
                     break;
             }
@@ -1402,9 +1411,17 @@ trait SendsMessages
                 continue;
             }
             $info = (new MessageConverter($this))->convert($messages[$id]);
-            if ($info !== null) {
-                $result[] = $this->addSentMessage($info);
+            if ($info === null) {
+                continue;
             }
+            if (isset($scheduled[$id]) || !empty($messages[$id]['video_processing_pending'])) {
+                // not cached: no message can be found by it until it is sent
+                $info->id = 0;
+                $info->isContentChanged = false;
+                $result[] = $info;
+                continue;
+            }
+            $result[] = $this->addSentMessage($info);
         }
 
         return $result;
