@@ -8,6 +8,10 @@ namespace LaraGram\Server\Stats;
  * BotStatActor: the statistics of a bot (or of the whole server when it has
  * no parent) over the whole run, 5 seconds, a minute and an hour; events of
  * a bot are also added to its parent.
+ *
+ * The events of the current second are summed up first and added to the
+ * windows once the second is over or the statistics are read, so a request
+ * costs a few additions instead of an update of every window.
  */
 final class BotStatActor
 {
@@ -25,8 +29,16 @@ final class BotStatActor
 
     private int $activeFileUploadCount = 0;
 
+    /** The events of the second that started at $pendingSecond, not added to the windows yet. */
+    private BotStat $pending;
+
+    private float $pendingSecond = 0.0;
+
+    private bool $hasPending = false;
+
     public function __construct(private readonly ?self $parent = null)
     {
+        $this->pending = new BotStat();
         $now = microtime(true);
         foreach (self::DURATIONS as $duration) {
             $this->stats[] = new TimedStat(static fn (): BotStat => new BotStat(), (float) $duration, $now);
@@ -35,14 +47,14 @@ final class BotStatActor
 
     public function addRequest(int $size, int $fileCount, int $filesSize, int $filesMaxSize): void
     {
-        $now = microtime(true);
-        $this->addEvent(static function (BotStat $stat) use ($size, $fileCount, $filesSize, $filesMaxSize): void {
-            $stat->requestCount++;
-            $stat->requestBytes += $size;
-            $stat->requestFileCount += $fileCount;
-            $stat->requestFilesBytes += $filesSize;
-            $stat->requestFilesMaxBytes = max($stat->requestFilesMaxBytes, $filesMaxSize);
-        }, $now);
+        $stat = $this->pending(microtime(true));
+        $stat->requestCount++;
+        $stat->requestBytes += $size;
+        $stat->requestFileCount += $fileCount;
+        $stat->requestFilesBytes += $filesSize;
+        if ($filesMaxSize > $stat->requestFilesMaxBytes) {
+            $stat->requestFilesMaxBytes = $filesMaxSize;
+        }
         $this->activeRequestCount++;
         $this->activeFileUploadCount += $fileCount;
         $this->activeFileUploadBytes += $filesSize;
@@ -51,16 +63,14 @@ final class BotStatActor
 
     public function addResponse(bool $isOk, int $size, int $fileCount, int $filesSize): void
     {
-        $now = microtime(true);
-        $this->addEvent(static function (BotStat $stat) use ($isOk, $size): void {
-            $stat->responseCount++;
-            if ($isOk) {
-                $stat->responseCountOk++;
-            } else {
-                $stat->responseCountError++;
-            }
-            $stat->responseBytes += $size;
-        }, $now);
+        $stat = $this->pending(microtime(true));
+        $stat->responseCount++;
+        if ($isOk) {
+            $stat->responseCountOk++;
+        } else {
+            $stat->responseCountError++;
+        }
+        $stat->responseBytes += $size;
         $this->activeRequestCount = max(0, $this->activeRequestCount - 1);
         $this->activeFileUploadCount = max(0, $this->activeFileUploadCount - $fileCount);
         $this->activeFileUploadBytes = max(0, $this->activeFileUploadBytes - $filesSize);
@@ -69,17 +79,39 @@ final class BotStatActor
 
     public function addUpdate(): void
     {
-        $this->addEvent(static function (BotStat $stat): void {
-            $stat->updateCount++;
-        }, microtime(true));
+        $this->pending(microtime(true))->updateCount++;
         $this->parent?->addUpdate();
     }
 
-    private function addEvent(callable $apply, float $now): void
+    /**
+     * The sums of the current second, after adding those of an earlier one to the windows.
+     */
+    private function pending(float $now): BotStat
     {
         $this->lastActivityTimestamp = $now;
+        $second = floor($now);
+        if ($second !== $this->pendingSecond) {
+            $this->flush();
+            $this->pendingSecond = $second;
+        }
+        $this->hasPending = true;
+
+        return $this->pending;
+    }
+
+    private function flush(): void
+    {
+        if (!$this->hasPending) {
+            return;
+        }
+        $pending = $this->pending;
+        $this->pending = new BotStat();
+        $this->hasPending = false;
+        $apply = static function (BotStat $stat) use ($pending): void {
+            $stat->add($pending);
+        };
         foreach ($this->stats as $stat) {
-            $stat->addEvent($apply, $now);
+            $stat->addEvent($apply, $this->pendingSecond);
         }
     }
 
@@ -90,6 +122,7 @@ final class BotStatActor
      */
     public function asVector(float $now): array
     {
+        $this->flush();
         $result = [];
         foreach ($this->stats as $i => $timed) {
             [$stat, $duration] = $timed->statDuration($now);
@@ -113,6 +146,7 @@ final class BotStatActor
 
     public function getScore(float $now): float
     {
+        $this->flush();
         [$minute, $minuteDuration] = $this->stats[2]->statDuration($now);
         $minuteScore = $minute->requestCount + $minute->updateCount;
         if ($minuteDuration != 0.0) {
@@ -129,9 +163,12 @@ final class BotStatActor
 
     public function getMinuteUpdateCount(float $now): float
     {
-        [$minute, $duration] = $this->stats[2]->statDuration($now);
+        // asked on every request: the current second is not added for it
+        $minute = $this->stats[2]->getStat($now);
+        $duration = $this->stats[2]->duration($now);
+        $count = $minute->updateCount + ($this->hasPending ? $this->pending->updateCount : 0.0);
 
-        return $duration != 0.0 ? $minute->updateCount / $duration : $minute->updateCount;
+        return $duration != 0.0 ? $count / $duration : $count;
     }
 
     public function getActiveRequestCount(): int

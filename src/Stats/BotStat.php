@@ -20,6 +20,23 @@ final class BotStat
     public float $responseBytes = 0.0;
     public float $updateCount = 0.0;
 
+    /**
+     * Add the counters of $other.
+     */
+    public function add(self $other): void
+    {
+        $this->requestCount += $other->requestCount;
+        $this->requestBytes += $other->requestBytes;
+        $this->requestFileCount += $other->requestFileCount;
+        $this->requestFilesBytes += $other->requestFilesBytes;
+        $this->requestFilesMaxBytes = max($this->requestFilesMaxBytes, $other->requestFilesMaxBytes);
+        $this->responseCount += $other->responseCount;
+        $this->responseCountOk += $other->responseCountOk;
+        $this->responseCountError += $other->responseCountError;
+        $this->responseBytes += $other->responseBytes;
+        $this->updateCount += $other->updateCount;
+    }
+
     public function normalize(float $duration): void
     {
         if ($duration == 0.0) {

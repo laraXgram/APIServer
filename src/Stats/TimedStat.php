@@ -51,6 +51,16 @@ final class TimedStat
     }
 
     /**
+     * The duration the stat covers.
+     */
+    public function duration(float $now): float
+    {
+        $this->update($now);
+
+        return $now - $this->currentTimestamp;
+    }
+
+    /**
      * @return array{0: T, 1: float} a copy of the stat and the duration it covers
      */
     public function statDuration(float $now): array
