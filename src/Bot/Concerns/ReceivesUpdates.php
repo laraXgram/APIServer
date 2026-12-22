@@ -37,7 +37,7 @@ trait ReceivesUpdates
     /** @var array<int, array{queue: list<array{0: MessageInfo, 1: bool}>, active: bool}> */
     private array $newMessageQueues = [];
 
-    /** @var array<string, MessageInfo> "chat_id:message_id" => message */
+    /** @var array<int|string, MessageInfo> by messageKey() */
     private array $messages = [];
 
     /** @var array<string, true> "chat_id:ephemeral_message_id" of received ephemeral messages (Dialog::ephemeral_message_ids) */
@@ -109,12 +109,15 @@ trait ReceivesUpdates
                 $this->onUpdateMessageWidgetData($update);
                 break;
             case 'updateDeleteMessages':
-                // Private chats and basic groups share one id space; the chat is unknown here.
+                // the chat is unknown here, but private chats and basic groups share one id space
+                foreach ($update['messages'] ?? [] as $id) {
+                    unset($this->messages[(int) $id]);
+                }
                 break;
             case 'updateDeleteChannelMessages':
                 $chatId = ChatId::fromChannel((int) $update['channel_id']);
                 foreach ($update['messages'] ?? [] as $id) {
-                    unset($this->messages[$chatId.':'.$id]);
+                    unset($this->messages[self::messageKey($chatId, (int) $id)]);
                 }
                 break;
             default:
@@ -333,18 +336,28 @@ trait ReceivesUpdates
     }
 
     /**
+     * The key of a remembered message. Messages of private chats and basic
+     * groups are numbered together, so their identifier alone names them
+     * (MessagesManager::message_id_to_dialog_id_).
+     */
+    private static function messageKey(int $chatId, int $messageId): int|string
+    {
+        return ChatId::type($chatId) === ChatId::TYPE_SUPERGROUP ? $chatId.':'.$messageId : $messageId;
+    }
+
+    /**
      * Client::add_message: remember a message, keeping the old content of an
      * edited message unless it changed.
      */
     private function addMessage(MessageInfo $info): MessageInfo
     {
-        $key = $info->chatId.':'.$info->id;
+        $key = self::messageKey($info->chatId, $info->id);
 
-        if (isset($this->messages[$key])) {
-            $old = $this->messages[$key];
+        $old = $this->getMessage($info->chatId, $info->id, true);
+        if ($old !== null) {
             $info->isContentChanged = $old->isContentChanged || $old->content != $info->content || $old->senderTag !== $info->senderTag
                 || $old->suggestedPostInfo != $info->suggestedPostInfo;
-        } elseif (count($this->messages) >= self::MAX_CACHED_MESSAGES) {
+        } elseif (!isset($this->messages[$key]) && count($this->messages) >= self::MAX_CACHED_MESSAGES) {
             unset($this->messages[array_key_first($this->messages)]);
         }
 
@@ -355,7 +368,9 @@ trait ReceivesUpdates
 
     public function forgetMessage(int $chatId, int $messageId): void
     {
-        unset($this->messages[$chatId.':'.$messageId]);
+        if ($this->getMessage($chatId, $messageId, true) !== null) {
+            unset($this->messages[self::messageKey($chatId, $messageId)]);
+        }
     }
 
     public function getMessage(int $chatId, int $messageId, bool $forceCache): ?MessageInfo
@@ -364,8 +379,8 @@ trait ReceivesUpdates
             return null;
         }
 
-        $message = $this->messages[$chatId.':'.$messageId] ?? null;
-        if ($message === null || (!$forceCache && $message->content['_'] === 'messagePoll')) {
+        $message = $this->messages[self::messageKey($chatId, $messageId)] ?? null;
+        if ($message === null || $message->chatId !== $chatId || (!$forceCache && $message->content['_'] === 'messagePoll')) {
             return null;
         }
 
