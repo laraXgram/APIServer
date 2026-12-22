@@ -39,6 +39,7 @@ trait HandlesFiles
     private const MAX_PHOTO_SIZE = 10 << 20;
     private const MAX_VIDEO_NOTE_SIZE = 12 << 20;
     private const MAX_PHOTO_HASH_SIZE = 11000000;
+    private const MAX_PHOTO_HASHES = 10000;
 
     /** @var array<string, RemoteFileLocation> SHA-256 of an uploaded photo => its photo on the server */
     private array $uploadedPhotoHashes = [];
@@ -475,6 +476,9 @@ trait HandlesFiles
             $this->uploadedPhotoHashes[$hash] = RemoteFileLocation::photo(FileType::PHOTO, (int) ($photo['dc_id'] ?? 0), (int) $photo['id'],
                 (int) ($photo['access_hash'] ?? 0), (string) ($photo['file_reference'] ?? ''),
                 PhotoSizeSource::thumbnail(FileType::PHOTO, (string) ($last['type'] ?? 'y')));
+            if (count($this->uploadedPhotoHashes) > self::MAX_PHOTO_HASHES) {
+                unset($this->uploadedPhotoHashes[array_key_first($this->uploadedPhotoHashes)]);
+            }
         }
     }
 

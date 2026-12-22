@@ -262,7 +262,9 @@ trait ResolvesChats
         return ChatId::type($chatId) === ChatId::TYPE_SUPERGROUP && !$this->isBroadcastChannel($chatId);
     }
 
-    /** @var array<int, array{0: array<string, mixed>, 1: float}> chat id => [TL full info, load time] */
+    private const CHAT_FULL_TTL = 60;
+
+    /** @var array<int, array{0: array<string, mixed>, 1: float}> chat id => [TL full info, load time], oldest first */
     private array $chatFulls = [];
 
     /**
@@ -274,7 +276,7 @@ trait ResolvesChats
     public function getChatFull(int $chatId, bool $force = false): array
     {
         $cached = $this->chatFulls[$chatId] ?? null;
-        if (!$force && $cached !== null && microtime(true) - $cached[1] < 60) {
+        if (!$force && $cached !== null && microtime(true) - $cached[1] < self::CHAT_FULL_TTL) {
             return $cached[0];
         }
 
@@ -289,7 +291,15 @@ trait ResolvesChats
         }
 
         $full = (array) ($result['full_user'] ?? $result['full_chat'] ?? []);
-        $this->chatFulls[$chatId] = [$full, microtime(true)];
+        $now = microtime(true);
+        unset($this->chatFulls[$chatId]);
+        foreach ($this->chatFulls as $id => [, $loaded]) {
+            if ($now - $loaded < self::CHAT_FULL_TTL) {
+                break;
+            }
+            unset($this->chatFulls[$id]);
+        }
+        $this->chatFulls[$chatId] = [$full, $now];
 
         return $full;
     }
