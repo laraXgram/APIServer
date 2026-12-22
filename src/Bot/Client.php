@@ -312,6 +312,8 @@ final class Client
         return [
             'session_store' => new DatabaseStore($this->database, 's:'),
             'state_store' => new DatabaseStore($this->database, 't:'),
+            // an update writes the state of its own chat, not that of every channel of the bot
+            'split_update_state' => true,
             'peer_database' => new ChatPeers(fn (int $id) => $this->peerEntry($id), fn (array $users, array $chats) => $this->addEntities($users, $chats)),
         ];
     }
