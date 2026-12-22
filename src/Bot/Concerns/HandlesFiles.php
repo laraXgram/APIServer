@@ -341,6 +341,36 @@ trait HandlesFiles
     }
 
     /**
+     * FileManager::get_file_name: the name an upload is sent with. Telegram
+     * rejects a file whose name has no extension of its type (PHOTO_EXT_INVALID).
+     */
+    private static function uploadFileName(int $fileType, string $path): string
+    {
+        [$allowed, $default, $extension] = match ($fileType) {
+            FileType::THUMBNAIL => [['jpg', 'jpeg', 'webp'], 'thumbnail', 'jpg'],
+            FileType::PROFILE_PHOTO, FileType::PHOTO, FileType::PHOTO_STORY, FileType::SELF_DESTRUCTING_PHOTO
+                => [['jpg', 'jpeg', 'gif', 'png', 'tif', 'bmp'], 'photo', 'jpg'],
+            FileType::VOICE_NOTE, FileType::SELF_DESTRUCTING_VOICE_NOTE
+                => [['ogg', 'oga', 'mp3', 'mpeg3', 'm4a', 'opus'], 'voice', 'oga'],
+            FileType::VIDEO, FileType::VIDEO_NOTE, FileType::SELF_DESTRUCTING_VIDEO, FileType::SELF_DESTRUCTING_VIDEO_NOTE,
+            FileType::LIVE_PHOTO, FileType::SELF_DESTRUCTING_LIVE_PHOTO
+                => [['mov', '3gp', 'mpeg4', 'mp4', 'mkv'], 'video', 'mp4'],
+            FileType::VIDEO_STORY => [['mp4'], 'video', 'mp4'],
+            FileType::AUDIO => [['ogg', 'oga', 'mp3', 'mpeg3', 'm4a'], 'audio', 'mp3'],
+            FileType::WALLPAPER, FileType::BACKGROUND => [['jpg', 'jpeg', 'png'], 'wallpaper', 'jpg'],
+            FileType::STICKER => [['webp', 'tgs', 'webm'], 'sticker', 'webp'],
+            FileType::RINGTONE => [['ogg', 'oga', 'mp3', 'mpeg3'], 'notification_sound', 'mp3'],
+            default => [null, '', ''],
+        };
+        $name = FileName::baseName($path);
+        if ($allowed === null || in_array(FileName::split($path)[1], $allowed, true)) {
+            return $name;
+        }
+
+        return ($name === '' ? $default : $name).'.'.$extension;
+    }
+
+    /**
      * FileUploadManager: upload a local file; the TL InputFile.
      *
      * @param array<string, mixed> $file
@@ -351,12 +381,13 @@ trait HandlesFiles
         if (isset($file['photo_hash'])) {
             $this->pendingPhotoHashes[\Swoole\Coroutine::getCid()][] = $file['photo_hash'];
         }
+        $name = self::uploadFileName($file['type'], $file['path']);
         try {
             if (isset($file['stream'])) {
-                return $file['stream']->inputFile($this->td, FileName::baseName($file['path']));
+                return $file['stream']->inputFile($this->td, $name);
             }
 
-            return (new FileUploader($this->td))->fromPath($file['path'], FileName::baseName($file['path']));
+            return (new FileUploader($this->td))->fromPath($file['path'], $name);
         } catch (QueryError $e) {
             throw $e;
         } catch (\Throwable $e) {
